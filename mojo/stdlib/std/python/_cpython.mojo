@@ -588,6 +588,63 @@ struct PyObject(
         )
 
 
+@fieldwise_init
+struct _PyMutex(Defaultable, ImplicitlyCopyable):
+    """CPython `PyMutex` from `Include/cpython/lock.h`."""
+
+    # https://github.com/python/cpython/blob/323c59a5e348347be2ce2b7ea55fcb30bf68b2d3/Include/cpython/lock.h#L29
+
+    var bits: UInt8
+
+    def __init__(out self):
+        self.bits = 0
+
+
+@fieldwise_init
+struct PyObject_FreeThreaded(
+    Defaultable,
+    ImplicitlyCopyable,
+    Writable,
+):
+    """CPython free-threaded `_object` layout (`Py_GIL_DISABLED`). Same docs for `PyObject` apply,
+    but with additional fields used by the free-threaded interpreter.
+    """
+
+    var object_tid: c_size_t
+    var object_flags: UInt16
+    var object_mutex: _PyMutex
+    var object_gc_bits: UInt8
+    var object_ref_local: UInt32
+    var object_ref_shared: Py_ssize_t
+    var object_type: PyTypeObjectPtr
+
+    def __init__(out self):
+        self.object_tid = 0
+        self.object_flags = 0
+        self.object_mutex = {}
+        self.object_gc_bits = 0
+        self.object_ref_local = 0
+        self.object_ref_shared = 0
+        self.object_type = {}
+
+    def write_to(self, mut writer: Some[Writer]):
+        """Formats to the provided Writer.
+
+        Args:
+            writer: The object to write to.
+        """
+
+        writer.write("PyObject_FreeThreaded(")
+        writer.write("object_tid=", self.object_tid, ",")
+        writer.write("object_flags=", self.object_flags, ",")
+        writer.write("object_mutex=", self.object_mutex.bits, ",")
+        writer.write("object_gc_bits=", self.object_gc_bits, ",")
+        writer.write("object_ref_local=", self.object_ref_local, ",")
+        writer.write("object_ref_shared=", self.object_ref_shared, ",")
+        writer.write("object_type=", self.object_type)
+        writer.write(")")
+
+
 # Mojo doesn't have macros, so we define it here for ease.
 struct PyModuleDef_Base(Defaultable, Movable, Writable):
     """PyModuleDef_Base.
@@ -669,29 +726,32 @@ struct PyModuleDef_Slot:
     var value: OpaquePointer[MutAnyOrigin]
 
 
-struct PyModuleDef(Movable, Writable):
-    """The Python module definition structs that holds all of the information
-    needed to create a module.
+# Common function pointer types used in `_PyModuleDef_Body`/`_PyModuleDef_FreeThreaded`.
+# TODO(MOCO-1138): These are C ABI function pointers, not Mojo functions.
+comptime _PyModuleDef_visitproc_fn_type = def(
+    PyObjectPtr, OpaquePointer[MutAnyOrigin]
+) thin -> c_int
+comptime _PyModuleDef_traverse_fn_type = def(
+    PyObjectPtr, _PyModuleDef_visitproc_fn_type, OpaquePointer[MutAnyOrigin]
+) thin -> c_int
+comptime _PyModuleDef_clear_fn_type = def(PyObjectPtr) thin -> c_int
+comptime _PyModuleDef_free_fn_type = def(
+    OpaquePointer[MutAnyOrigin]
+) thin -> OpaquePointer[MutAnyOrigin]
 
-    References:
-    - https://docs.python.org/3/c-api/module.html#c.PyModuleDef
-    """
 
-    var base: PyModuleDef_Base
+struct _PyModuleDef_Body(Movable):
+    """Shared `PyModuleDef` fields after `PyModuleDef_Base`."""
 
     var name: _CPointer[c_char, StaticConstantOrigin]
     """Name for the new module."""
-
     var docstring: _CPointer[c_char, StaticConstantOrigin]
     """Points to the contents of the docstring for the module."""
-
     var size: Py_ssize_t
     """Size of per-module data."""
-
     var methods: _CPointer[PyMethodDef, MutAnyOrigin]
     """A pointer to a table of module-level functions. Can be null if there
     are no functions present."""
-
     var slots: _CPointer[PyModuleDef_Slot, MutAnyOrigin]
     """An array of slot definitions for multi-phase initialization, terminated
     by a `{0, NULL}` entry."""
@@ -719,16 +779,60 @@ struct PyModuleDef(Movable, Writable):
     or `NULL` if not needed."""
 
     def __init__(out self, name: StaticString):
-        self.base = {}
         self.name = name.unsafe_ptr().bitcast[c_char]()
         self.docstring = {}
         # setting `size` to -1 means that the module does not support sub-interpreters
         self.size = -1
         self.methods = {}
         self.slots = {}
-        self.traverse_fn = _null_fn_ptr[Self._traverse_fn_type]()
-        self.clear_fn = _null_fn_ptr[Self._clear_fn_type]()
-        self.free_fn = _null_fn_ptr[Self._free_fn_type]()
+        self.traverse_fn = _null_fn_ptr[_PyModuleDef_traverse_fn_type]()
+        self.clear_fn = _null_fn_ptr[_PyModuleDef_clear_fn_type]()
+        self.free_fn = _null_fn_ptr[_PyModuleDef_free_fn_type]()
+
+
+struct PyModuleDef_Base_FreeThreaded(Defaultable, Movable):
+    """`PyModuleDef_Base` for free-threaded CPython (`Py_GIL_DISABLED`)."""
+
+    var object_base: PyObject_FreeThreaded
+
+    # TODO(MOCO-1138): This is a C ABI function pointer, not a Mojo function.
+    comptime _init_fn_type = def() thin -> PyObjectPtr
+    var init_fn: Self._init_fn_type
+    var index: Py_ssize_t
+    var dict_copy: PyObjectPtr
+
+    def __init__(out self):
+        self.object_base = {}
+        self.init_fn = _null_fn_ptr[Self._init_fn_type]()
+        self.index = 0
+        self.dict_copy = {}
+
+
+struct _PyModuleDef_FreeThreaded(Movable):
+    var base: PyModuleDef_Base_FreeThreaded
+    var body: _PyModuleDef_Body
+    """The trailing CPython `PyModuleDef` fields after `m_base`."""
+
+    def __init__(out self, name: StaticString):
+        self.base = {}
+        self.body = _PyModuleDef_Body(name)
+
+
+struct PyModuleDef(Movable, Writable):
+    """The Python module definition structs that holds all of the information
+    needed to create a module.
+
+    References:
+    - https://docs.python.org/3/c-api/module.html#c.PyModuleDef
+    """
+
+    var base: PyModuleDef_Base
+    var body: _PyModuleDef_Body
+    """The trailing CPython `PyModuleDef` fields after `m_base`."""
+
+    def __init__(out self, name: StaticString):
+        self.base = {}
+        self.body = _PyModuleDef_Body(name)
 
     # ===-------------------------------------------------------------------===#
     # Trait implementations
@@ -747,11 +851,11 @@ struct PyModuleDef(Movable, Writable):
 
         writer.write("PyModuleDef(")
         writer.write("base=", self.base, ",")
-        writer.write("name=", self.name, ",")
-        writer.write("docstring=", self.docstring, ",")
-        writer.write("size=", self.size, ",")
-        writer.write("methods=", self.methods, ",")
-        writer.write("slots=", self.slots, ",")
+        writer.write("name=", self.body.name, ",")
+        writer.write("docstring=", self.body.docstring, ",")
+        writer.write("size=", self.body.size, ",")
+        writer.write("methods=", self.body.methods, ",")
+        writer.write("slots=", self.body.slots, ",")
         writer.write("traverse_fn=<unprintable>", ",")
         writer.write("clear_fn=<unprintable>", ",")
         writer.write("free_fn=<unprintable>")
@@ -765,10 +869,10 @@ struct PyModuleDef(Movable, Writable):
             writer: The object to write to.
         """
         fmt.FormatStruct(writer, "PyModuleDef").fields(
-            fmt.Named("name", self.name),
-            fmt.Named("size", self.size),
-            fmt.Named("methods", self.methods),
-            fmt.Named("slots", self.slots),
+            fmt.Named("name", self.body.name),
+            fmt.Named("size", self.body.size),
+            fmt.Named("methods", self.body.methods),
+            fmt.Named("slots", self.body.slots),
         )
 
 
@@ -1256,6 +1360,14 @@ def _PyType_GetName_dummy(type: PyTypeObjectPtr) abi("C") -> PyObjectPtr:
     abort("PyType_GetName is not available in this Python version")
 
 
+def _PyUnstable_Module_SetGIL_dummy(
+    module: PyObjectPtr, gil: OpaquePointer[MutAnyOrigin]
+) -> c_int:
+    _ = module
+    _ = gil
+    return 0
+
+
 # ===-------------------------------------------------------------------===#
 # Context Managers for Python GIL and Threading
 # ===-------------------------------------------------------------------===#
@@ -1368,6 +1480,8 @@ struct CPython(Defaultable, Movable):
     """The handle to the CPython shared library."""
     var version: PythonVersion
     """The version of the Python runtime."""
+    var is_free_threaded: Bool
+    """Whether the loaded Python runtime is built with `Py_GIL_DISABLED`."""
     var init_error: StaticString
     """An error message if initialization failed."""
 
@@ -1465,6 +1579,7 @@ struct CPython(Defaultable, Movable):
     # Module Objects
     var _PyModule_GetDict: PyModule_GetDict.type
     var _PyModule_Create2: PyModule_Create2.type
+    var _PyModule_Create2_FreeThreaded: PyModule_Create2_FreeThreaded.type
     var _PyModule_AddFunctions: PyModule_AddFunctions.type
     var _PyModule_AddObjectRef: PyModule_AddObjectRef.type
     # Slice Objects
@@ -1534,6 +1649,11 @@ struct CPython(Defaultable, Movable):
             self.version = PythonVersion(_py_get_version(self.lib.borrow()))
         else:
             self.version = PythonVersion(0, 0, 0)
+
+        # Present only when CPython is built with `Py_GIL_DISABLED`.
+        self.is_free_threaded = self.lib.check_symbol(
+            "PyUnstable_Module_SetGIL"
+        )
 
         # The Very High Level Layer
         self._PyRun_SimpleString = PyRun_SimpleString.load(self.lib.borrow())
@@ -1678,6 +1798,9 @@ struct CPython(Defaultable, Movable):
         # Module Objects
         self._PyModule_GetDict = PyModule_GetDict.load(self.lib.borrow())
         self._PyModule_Create2 = PyModule_Create2.load(self.lib.borrow())
+        self._PyModule_Create2_FreeThreaded = (
+            PyModule_Create2_FreeThreaded.load(self.lib.borrow())
+        )
         self._PyModule_AddFunctions = PyModule_AddFunctions.load(
             self.lib.borrow()
         )
@@ -2899,7 +3022,25 @@ struct CPython(Defaultable, Movable):
         # if this mismatches with the user's Python, then a `RuntimeWarning` is emitted according to the
         # docs.
         comptime module_api_version: c_int = 1013
-        return self._PyModule_Create2(module_def_ptr, module_api_version)
+
+        # Handle differences for a free-threaded module
+        if self.is_free_threaded:
+            var module_def_ptr = alloc[_PyModuleDef_FreeThreaded](1)
+            module_def_ptr.init_pointee_move(_PyModuleDef_FreeThreaded(name))
+            var module = self._PyModule_Create2_FreeThreaded(
+                module_def_ptr, module_api_version
+            )
+            if module:
+                if (
+                    self._PyUnstable_Module_SetGIL(module, Py_MOD_GIL_NOT_USED)
+                    == -1
+                ):
+                    return {}
+            return module
+        else:
+            var module_def_ptr = alloc[PyModuleDef](1)
+            module_def_ptr.init_pointee_move(PyModuleDef(name))
+            return self._PyModule_Create2(module_def_ptr, module_api_version)
 
     def PyModule_AddFunctions(
         self,

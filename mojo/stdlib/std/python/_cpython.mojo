@@ -546,8 +546,10 @@ struct PyObject(
     """All object types are extensions of this type. This is a type which
     contains the information Python needs to treat a pointer to an object as an
     object. In a normal “release” build, it contains only the object's reference
-    count and a pointer to the corresponding type object. Nothing is actually
-    declared to be a PyObject, but every pointer to a Python object can be cast
+    count and a pointer to the corresponding type object. In the free-threaded
+    build (i.e. Py_GIL_DISABLED), it contains additional fields, see
+    _PyObject_FreeThreaded for more details. Nothing is actually declared to be a
+    PyObject, but every pointer to a Python object can be cast
     to a PyObject.
 
     References:
@@ -585,6 +587,87 @@ struct PyObject(
             writer: The object to write to.
         """
         fmt.FormatStruct(writer, "PyObject").fields(
+            fmt.Named("object_ref_count", self.object_ref_count),
+            fmt.Named("object_type", self.object_type),
+        )
+
+@fieldwise_init
+struct _PyMutex(Defaultable, ImplicitlyCopyable):
+    """CPython `PyMutex` from `Include/cpython/lock.h`."""
+
+    # https://github.com/python/cpython/blob/629da5c914b4407e01c1dc06cbcbd8dce825fef3/Include/cpython/pylock.h#L33
+
+    var bits: UInt8
+
+    def __init__(out self):
+        self.bits = 0
+
+
+@fieldwise_init
+struct _PyObject_FreeThreaded(
+    Defaultable,
+    ImplicitlyCopyable,
+    Writable,
+):
+    """CPython free-threaded `_object` layout (`Py_GIL_DISABLED`). Same docs for `PyObject` apply,
+    but with additional fields used by the free-threaded interpreter.
+
+
+    """
+
+    # https://github.com/python/cpython/blob/629da5c914b4407e01c1dc06cbcbd8dce825fef3/Include/object.h#L156
+
+    var object_tid: c_size_t
+    var object_flags: UInt16
+    var object_mutex: _PyMutex
+    var object_gc_bits: UInt8
+    var object_ref_local: UInt32
+    var object_ref_count: Py_ssize_t
+    var object_type: PyTypeObjectPtr
+
+    def __init__(out self):
+        self.object_tid = 0
+        self.object_flags = 0
+        self.object_mutex = {}
+        self.object_gc_bits = 0
+        self.object_ref_local = 0
+        self.object_ref_count = 0
+        self.object_type = {}
+
+    # ===-------------------------------------------------------------------===#
+    # Methods
+    # ===-------------------------------------------------------------------===#
+
+    def write_to(self, mut writer: Some[Writer]):
+        """Formats to the provided Writer.
+
+        Args:
+            writer: The object to write to.
+        """
+
+        writer.write("_PyObject_FreeThreaded(")
+        writer.write("object_tid=", self.object_tid, ",")
+        writer.write("object_flags=", self.object_flags, ",")
+        writer.write("object_mutex=", self.object_mutex.bits, ",")
+        writer.write("object_gc_bits=", self.object_gc_bits, ",")
+        writer.write("object_ref_local=", self.object_ref_local, ",")
+        writer.write("object_ref_count=", self.object_ref_shared, ",")
+        writer.write("object_type=", self.object_type)
+        writer.write(")")
+
+    @no_inline
+    def write_repr_to(self, mut writer: Some[Writer]):
+        """Writes the repr of this `_PyObject_FreeThreaded` to a writer.
+
+        Args:
+            writer: The object to write to.
+        """
+        fmt.FormatStruct(writer, "_PyObject_FreeThreaded").fields(
+            fmt.Named("object_tid", self.object_tid),
+            fmt.Named("object_flags", self.object_flags),
+            fmt.Named("object_mutex", self.object_mutex.bits),
+            fmt.Named("object_gc_bits", self.object_gc_bits),
+            fmt.Named("object_ref_local", self.object_ref_local),
             fmt.Named("object_ref_count", self.object_ref_count),
             fmt.Named("object_type", self.object_type),
         )
@@ -2894,6 +2977,8 @@ struct CPython(Defaultable, Movable):
         # for what we want to do here.
         var module_def_ptr = alloc(Layout[PyModuleDef].single()).unsafe_leak()
         module_def_ptr.init_pointee_move(PyModuleDef(name))
+
+        print("HELLO COLE")
 
         # TODO: set gil stuff
         # Note: Python automatically calls https://docs.python.org/3/c-api/module.html#c.PyState_AddModule
